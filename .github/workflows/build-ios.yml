@@ -1,0 +1,101 @@
+name: Build Soundcore Manager for iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: 'Bundle identifier (must match the provisioning profile)'
+        required: false
+        default: 'com.capyvibe.soundcore'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/**'
+      - 'scripts/**'
+
+concurrency:
+  group: ios-build
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.50.4'
+  UPSTREAM_REPO: 'https://github.com/tacshi/Soundcore.git'
+  BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.capyvibe.soundcore' }}
+
+jobs:
+  build:
+    name: Compile on macOS 26 / Xcode 27
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "Xcode path: $(xcode-select -p)"
+
+      - name: Clone Soundcore source
+        run: git clone --depth 1 "$UPSTREAM_REPO" soundcore
+
+      - name: Install Flutter ${{ env.FLUTTER_VERSION }}
+        run: |
+          curl -fsSL --retry 3 -o /tmp/flutter.zip \
+            "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/flutter_macos_arm64_${FLUTTER_VERSION}-stable.zip"
+          unzip -q /tmp/flutter.zip -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          echo "FLUTTER_ROOT=$RUNNER_TEMP/flutter" >> "$GITHUB_ENV"
+
+      - name: Flutter doctor & pub get
+        working-directory: soundcore
+        run: |
+          flutter --version
+          flutter doctor -v || true
+          flutter pub get
+
+      - name: Patch signing identity for personal team
+        working-directory: soundcore
+        run: |
+          sed -i '' "s/com.capyvibe.soundcore/${BUNDLE_ID}/g" ios/Runner.xcodeproj/project.pbxproj || true
+          echo "Bundle ID set to ${BUNDLE_ID}"
+
+      - name: Build iOS (no codesign)
+        working-directory: soundcore
+        run: flutter build ios --release --no-codesign
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -R soundcore/build/ios/iphoneos/Runner.app build/ipa/Payload/
+          (cd build/ipa && zip -qr "$GITHUB_WORKSPACE/Soundcore-unsigned.ipa" Payload)
+          ls -lh "$GITHUB_WORKSPACE/Soundcore-unsigned.ipa"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+            soundcore/build/ios/iphoneos/Runner.app/Info.plist
+
+      - name: Sign with development identity (when secrets are configured)
+        env:
+          CERT_B64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          PROFILE_B64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.IOS_KEYCHAIN_PASSWORD }}
+          TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          if [ -z "$CERT_B64" ] || [ -z "$PROFILE_B64" ]; then
+            echo "::notice::No signing secrets configured - skipping signed IPA."
+            exit 0
+          fi
+          bash scripts/sign-and-package.sh
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: soundcore-ios
+          path: |
+            Soundcore-unsigned.ipa
+            Soundcore-signed.ipa
+          if-no-files-found: ignore
+          retention-days: 14
